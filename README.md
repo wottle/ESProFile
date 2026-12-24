@@ -1,4 +1,6 @@
 # ESProFile
+> **LisaFPGA users: if you installed this fork's firmware before December 23, 2026, please update it.** The older version stops the Lisa from using its hard disk (boot error 82) when the FPGA is running one of Alex's own LisaFPGA builds, because those hold a control line high that the older firmware took as a reason to stop every disk transfer. It works normally with the full [wottle/LisaFPGA](https://github.com/wottle/LisaFPGA) build, but update it before you switch to another one. To update, run `git pull` and then `./program_board.sh` in your copy of wottle/LisaFPGA. The disk images on your SD card are not touched. Alex's original ESProFile firmware is not affected.
+
 A powerful ESP32-based emulator and diagnostic tool for ProFile and Widget hard drives.
 
 ![IMG_1486](https://github.com/user-attachments/assets/cca3458e-213d-405e-afff-d3c4edb18b24)

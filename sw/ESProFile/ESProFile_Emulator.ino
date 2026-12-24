@@ -115,8 +115,13 @@ void emulatorSetup(){
 #endif
 #define PRES_BIT (1UL << PRESPin)
 #define LISANET_MODE_BIT (1UL << (LISANET_MODE_PIN - 32))
-inline __attribute__((__always_inline__)) bool lisanetModeHigh(){
-  return REG_READ(GPIO_IN1_REG) & LISANET_MODE_BIT;
+// MODE alone is not a request: upstream LisaFPGA bitstreams hold it high all the time, with the link input low (see
+// lisanet.h), so the loops only give up when both are high, which takes a WiFi board waiting for the card. The loop
+// records why it ended, because the link input also carries data and may read low a moment later.
+#define LISANET_REQUEST_BITS (LISANET_MODE_BIT | (1UL << (LISANET_LINK_RX_PIN - 32)))
+bool lisanetAborted = false; // the last transfer loop gave up because of a request
+inline __attribute__((__always_inline__)) bool lisanetRequested(uint32_t in){
+  return (in & LISANET_REQUEST_BITS) == LISANET_REQUEST_BITS;
 }
 void lisanetSwitchToServer(){
   disk.close(); // Every block write is already flushed (see the write path); this just releases the image
@@ -187,7 +192,7 @@ void emulatorLoop() {
   clearBSY(); // Raise BSY to show that we're ready to receive a command
 
   receiveCommand(); // Now receive the command from the host
-  if(lisanetModeHigh()){ // The loop gave up because MODE went high: don't act on a half-received command
+  if(lisanetAborted){ // The loop gave up because the WiFi board wants the card: don't act on a half-received command
     return;
   }
 
@@ -214,7 +219,8 @@ void emulatorLoop() {
 // That wouldn't normally be a problem, but when LisaFPGA is running at 75MHz, timings are tight enough that cache misses break things
 // The symptom is that the very first read op doesn't work, but subsequent ones do once this code is cached into IRAM
 IRAM_ATTR void sendMultiData() {
-  while(bitRead(REG_READ(CMD_IN_REG), CMDPin) == 1 && (REG_READ(PRES_IN_REG) & (PRES_BIT | LISANET_MODE_BIT)) == PRES_BIT){ // Stay in the data-sending loop until the host lowers CMD or the drive is reset
+  uint32_t in = 0; // GPIO32-63, as last read by the loop
+  while(bitRead(REG_READ(CMD_IN_REG), CMDPin) == 1 && ((in = REG_READ(PRES_IN_REG)) & PRES_BIT) && !lisanetRequested(in)){ // Stay in the data-sending loop until the host lowers CMD or the drive is reset
     currentState = bitRead(REG_READ(STRB_IN_REG), STRBPin); // Read the current state of STRB
     if(currentState == 0 and prevState == 1){ // If we see a falling edge on STRB, send the next byte
       sendParity(blockData[bufferIndex]); // Send the parity for the byte
@@ -223,11 +229,13 @@ IRAM_ATTR void sendMultiData() {
     }
     prevState = currentState; // Update the previous state of STRB
   }
+  lisanetAborted = lisanetRequested(in);
 }
 
 // This function receives bytes from the host to form the command buffer, and is in IRAM for the same reason as sendMultiData
 IRAM_ATTR void receiveCommand() {
-  while(bitRead(REG_READ(CMD_IN_REG), CMDPin) == 1 && (REG_READ(PRES_IN_REG) & (PRES_BIT | LISANET_MODE_BIT)) == PRES_BIT){ // Stay in the command-reception loop until the host lowers CMD or the drive is reset
+  uint32_t in = 0; // GPIO32-63, as last read by the loop
+  while(bitRead(REG_READ(CMD_IN_REG), CMDPin) == 1 && ((in = REG_READ(PRES_IN_REG)) & PRES_BIT) && !lisanetRequested(in)){ // Stay in the command-reception loop until the host lowers CMD or the drive is reset
     currentState = bitRead(REG_READ(STRB_IN_REG), STRBPin); // Read the current state of STRB
     if(currentState == 0 and prevState == 1){ // If we see a falling edge on STRB, read the bus and store the data in the command buffer
       commandBuffer[bufferIndex] = REG_READ(BUS_IN_REG) >> busOffset;
@@ -235,11 +243,13 @@ IRAM_ATTR void receiveCommand() {
     }
     prevState = currentState; // Update the previous state of STRB
   }
+  lisanetAborted = lisanetRequested(in);
 }
 
 // Another byte-receiving function, also in IRAM, but this one is for receiving data during a write command
 IRAM_ATTR void receiveMultiData() {
-  while(bitRead(REG_READ(CMD_IN_REG), CMDPin) == 1 && (REG_READ(PRES_IN_REG) & (PRES_BIT | LISANET_MODE_BIT)) == PRES_BIT){ // Stay in the data-receiving loop until the host lowers CMD or the drive is reset
+  uint32_t in = 0; // GPIO32-63, as last read by the loop
+  while(bitRead(REG_READ(CMD_IN_REG), CMDPin) == 1 && ((in = REG_READ(PRES_IN_REG)) & PRES_BIT) && !lisanetRequested(in)){ // Stay in the data-receiving loop until the host lowers CMD or the drive is reset
     currentState = bitRead(REG_READ(STRB_IN_REG), STRBPin); // Read the current state of STRB
     if(currentState == 0 and prevState == 1){ // If we see a falling edge on STRB, it means the data is valid
       blockData[bufferIndex] = REG_READ(BUS_IN_REG) >> busOffset; // So read the data from the bus into the blockData buffer
@@ -247,6 +257,7 @@ IRAM_ATTR void receiveMultiData() {
     }
     prevState = currentState; // Update the previous state of STRB
   }
+  lisanetAborted = lisanetRequested(in);
 }
 
 // Process and execute a read command
@@ -688,7 +699,7 @@ void writeDrive(){
   clearBSY(); // Raise BSY to tell the host that we're ready to receive the data
  
   receiveMultiData(); // And receive the block data from the host
-  if(lisanetModeHigh()){ // Gave up because MODE went high: never write a half-received block
+  if(lisanetAborted){ // Gave up because the WiFi board wants the card: never write a half-received block
     return;
   }
 
